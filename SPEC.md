@@ -422,3 +422,7 @@ Gäller `spe_tuner_klient.py` och `spe_tuner.py`. Logik utan GUI-import ligger i
 - **GUI-tråden:** `process_queue` körs var 20 ms. Mätare, etiketter, knappar och larmbanderollen uppdateras bara när värdet ändrats. Loggen (`tk.Text`) kapas till de senaste ca 500 raderna.
 - **Inställningsdialogen (klienten):** byggs 1,5 s efter start och målas osynligt (alpha 0) första gången 4 s efter start (skjuts upp under TX/tune), därefter parkeras den utanför bild. Visa/dölj flyttar den och ändrar alpha, ingen `withdraw`/`deiconify`. Orsak: första synliga målningen av fönstret kostar 0,2-2,7 s, en omvisning av ett redan målat fönster 10-60 ms.
 - **Stängning:** `_on_close` gömmer fönstret och stänger 1 s senare via `after` i stället för `time.sleep` på GUI-tråden.
+
+## Ikon (2026-12-16)
+
+`spe_tuner.ico` (16 till 256 px) sätts av `app_icon.py` tillsammans med ett eget app-id. Mörk platta #14202e, en mätarbåge #3fb6c9 och en visare #ff9f1c.

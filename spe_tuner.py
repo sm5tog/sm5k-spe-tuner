@@ -1851,6 +1851,8 @@ class TunerGUI:
 
 if __name__ == "__main__":
     root = tk.Tk()
+    from app_icon import set_app_icon
+    set_app_icon(root)
     app  = TunerGUI(root)
     root.mainloop()
 
