@@ -423,6 +423,13 @@ Gäller `spe_tuner_klient.py` och `spe_tuner.py`. Logik utan GUI-import ligger i
 - **Inställningsdialogen (klienten):** byggs 1,5 s efter start och målas osynligt (alpha 0) första gången 4 s efter start (skjuts upp under TX/tune), därefter parkeras den utanför bild. Visa/dölj flyttar den och ändrar alpha, ingen `withdraw`/`deiconify`. Orsak: första synliga målningen av fönstret kostar 0,2-2,7 s, en omvisning av ett redan målat fönster 10-60 ms.
 - **Stängning:** `_on_close` gömmer fönstret och stänger 1 s senare via `after` i stället för `time.sleep` på GUI-tråden.
 
+## Control interface (spe_tuner_klient.py)
+
+TCP on 127.0.0.1, settings key `control_port` (default 5570, 0 = off). One JSON object per line, one reply per line.
+Commands: `status` (target per mode, current mode, regulation on/off, status text, amp connected), `step` {mode: CW|DIGU, dir: -1|1} (same steps as the - and + buttons), `reg` {on: true|false}. Requests are executed on the GUI thread. Server: `spe_control.py`.
+
+`tune` {trx: 0|1, port} runs the single tune on that receiver (reply {ok, id}); refused if the tuner is on another TCI port, the amplifier gives no fresh telemetry or has an alarm, a tune runs, the radio transmits or the frequency is unknown. `sweep` {trx: 0|1, port} runs the sweep button's sequence (`run_tune`) on that receiver: the half band that VFO A on the receiver is in, one tune every 20 kHz from 1 kHz into the band, frequency and mode restored at the end (reply {ok, id}, the sweep goes on in the background); refused for the same reasons as `tune` and when the frequency is outside the bands. `tune_stop` stops any running tune or sweep (the sweep ends after the step in progress, carrier off). `status.tune` = {id, running, result: done|failed|stopped, detail, kind: tune|sweep, band}, and for a running sweep also {freq (Hz), step, steps}. A tuner without `kind` in `status.tune` has no sweep command. Logic: `spe_remote_tune.py`.
+
 ## Ikon (2026-12-16)
 
 `spe_tuner.ico` (16 till 256 px) sätts av `app_icon.py` tillsammans med ett eget app-id. Mörk platta #14202e, en mätarbåge #3fb6c9 och en visare #ff9f1c.

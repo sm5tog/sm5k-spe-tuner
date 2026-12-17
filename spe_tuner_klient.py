@@ -20,6 +20,8 @@ import socket
 import websocket
 
 import win_snap
+from spe_control import ControlServer
+from spe_remote_tune import RemoteTune
 from spe_logic import (BANDS, freq_to_band, curve_interpolate, curve_update,
                        choose_ff_drive, last_drive_key, curve_key, amp_band_from_freq)
 from spe_net import start_command_writer
@@ -35,6 +37,7 @@ DEFAULT_CONFIG = {
     "ampd_host": "192.168.68.107",
     "ampd_port": 5560,
     "target_power": {"CW": 300, "DIGU": 300},
+    "control_port": 5570,   # local control interface on 127.0.0.1 (0 = off)
     "drive_curve":  {},   # {"band|HIGH/LOW|RXn": {drive: power}} — gemensam för alla modes
     "last_drive":   {},   # {"band|mode|HIGH/LOW|RXn": {börvärde_W: drive}} — senast stabila drive
     "radios": [
@@ -78,6 +81,8 @@ def load_config():
                 else:
                     # Migrering från gammalt format (ett int-värde)
                     result["target_power"] = {"CW": int(tp), "DIGU": int(tp)}
+            if "control_port" in saved:
+                result["control_port"] = int(saved["control_port"])
             if "drive_curve" in saved:
                 # Gamla nycklar: utan effektläge = LOW, utan RX = RX2 (allt inlärt kom från RX2)
                 def _ck(k):
@@ -551,6 +556,8 @@ def ensure_standby(ws, cb):
         f = latest["flags"]
         if f and not f["op"]:
             return
+        if stop_requested.is_set():
+            return
         cb("status", f"STANDBY: toggle attempt {attempt+1}/3")
         toggle_operate()
         deadline = time.time() + 2.0
@@ -565,6 +572,8 @@ def ensure_standby(ws, cb):
 def validate_rf(ws, cb):
     deadline = time.time() + 3.0
     while time.time() < deadline:
+        if stop_requested.is_set():
+            return
         p = latest["power"]
         if p is not None and p > 0.0:
             if p > 15.0: panic(ws, cb, f"RF FAIL: power too high ({p:.1f} W, max 15 W)")
@@ -578,13 +587,17 @@ def validate_rf(ws, cb):
 # CORE – TUNE OPERATIONS
 # ──────────────────────────────────────────────────────────
 
-def manual_tune(callback):
-    stop_requested.clear()
-    if not latest["amp_on"]:
+def manual_tune(callback, trx=None):
+    """trx: the receiver to tune on (a request over the control interface, which has cleared stop_requested);
+    None: the receiver the tuner believes has TX (the button here)."""
+    remote = trx is not None            # a remote request has already checked the amplifier's telemetry
+    if not remote:
+        stop_requested.clear()
+        trx = latest["tx_trx"]
+    if not remote and not latest["amp_on"]:
         callback("error", "MANUAL TUNE FAIL: no serial connection")
         callback("done", None)
         return
-    trx  = latest["tx_trx"]
     freq = latest["freq_rx1"] if trx == 1 else latest["freq_rx0"]
     callback("log", f"TUNE START: tx_trx={trx} freq_rx0={latest['freq_rx0']} freq_rx1={latest['freq_rx1']} → använder RX{trx+1} {freq}")
     if not freq:
@@ -603,7 +616,8 @@ def manual_tune(callback):
             ensure_tx_ready(ws, trx)
             set_tx(ws, True, trx)
             validate_rf(ws, callback)
-            send_tune()
+            if not stop_requested.is_set():
+                send_tune()
             if not wait_for_tune(callback):
                 if not stop_requested.is_set():
                     panic(ws, callback, "TUNE FAIL: no tune cycle within timeout", trx)
@@ -621,27 +635,34 @@ def manual_tune(callback):
     stop_requested.clear()
     callback("done", None)
 
-def run_tune(band, callback):
-    stop_requested.clear()
-    if not latest["amp_on"]:
-        callback("error", "SWEEP FAIL: no serial connection")
-        callback("done", None)
-        return
+def run_tune(band, callback, trx=None):
+    """trx: the receiver to sweep on (a request over the control interface, which has checked the amplifier and cleared
+    stop_requested); None: the receiver the tuner believes has TX (the button here)."""
+    remote = trx is not None
+    if not remote:
+        stop_requested.clear()
+        if not latest["amp_on"]:
+            callback("error", "SWEEP FAIL: no serial connection")
+            callback("done", None)
+            return
     if band not in BANDS:
         callback("error", "Bad band")
         callback("done", None)
         return
 
-    trx = latest["tx_trx"]
+    if not remote:
+        trx = latest["tx_trx"]
     restore_freq = latest["freq_rx1"] if trx == 1 else latest["freq_rx0"]
     orig_mode = latest["modulation"].get(trx)
     start_f, end_f = BANDS[band]
+    steps = len(range(start_f + 1000, end_f + 1, SWEEP_STEP))
     ws = websocket.create_connection(_tci_url(), timeout=5)
     try:
         f = start_f + 1000   # börja 1 kHz in i bandet
         while f <= end_f:
             if stop_requested.is_set():
                 callback("log", "Sweep stopped"); break
+            callback("progress", (f, (f - start_f - 1000) // SWEEP_STEP + 1, steps))
             callback("status", f"Sweep RX{trx+1} {f/1_000_000:.3f} MHz")
             set_freq(ws, f, trx)
             time.sleep(FREQ_SETTLE)
@@ -651,6 +672,9 @@ def run_tune(band, callback):
             ensure_tx_ready(ws, trx)
             set_tx(ws, True, trx)
             validate_rf(ws, callback)
+            if stop_requested.is_set():
+                set_tx(ws, False, trx)
+                callback("log", "Sweep stopped"); break
             send_tune()
             if not wait_for_tune(callback):
                 if stop_requested.is_set():
@@ -986,6 +1010,8 @@ class TunerGUI:
         root.attributes("-topmost", True)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(POLL_MS, self.process_queue)
+        self._remote_tune = RemoteTune()
+        self._start_control()
         self.root.after(1500, self._prebuild_settings)   # bygg Inställningar dolt efter start
         self.root.after(4000, self._warm_settings)       # osynlig första målning, se SettingsDialog
 
@@ -1319,26 +1345,108 @@ class TunerGUI:
         self._reg_ff_applied = False   # nollställ så regleringen börjar om vid nästa TX
 
     def _reg_increase(self):
-        mode = self._reg_mode()
+        self._reg_step(self._reg_mode(), 1)
+
+    def _reg_decrease(self):
+        self._reg_step(self._reg_mode(), -1)
+
+    def _reg_step(self, mode, direction):
+        """One press of - or + (also from the control interface)."""
         if not mode:
             return
-        tp   = cfg["target_power"][mode]
-        step = 10 if tp < 100 else 100
-        cfg["target_power"][mode] = min(tp + step, 1500)
+        tp = cfg["target_power"][mode]
+        if direction > 0:
+            cfg["target_power"][mode] = min(tp + (10 if tp < 100 else 100), 1500)
+        else:
+            cfg["target_power"][mode] = max(tp - (10 if tp <= 100 else 100), 10)
         save_config(cfg)
         self._reg_update_label()
         self._reg_apply_ff()
 
-    def _reg_decrease(self):
-        mode = self._reg_mode()
-        if not mode:
+    # -- Control interface (stationhub) --------------------------------------
+
+    def _start_control(self):
+        port = cfg.get("control_port")
+        if not port:
             return
-        tp   = cfg["target_power"][mode]
-        step = 10 if tp <= 100 else 100
-        cfg["target_power"][mode] = max(tp - step, 10)
-        save_config(cfg)
-        self._reg_update_label()
-        self._reg_apply_ff()
+        try:
+            self._control = ControlServer(port, self._control_request)
+        except OSError:
+            self._log(f"Control interface: port {port} is in use")
+
+    def _control_request(self, request):
+        """Server thread: hand the request to the GUI thread and wait for the answer."""
+        box, done = [], threading.Event()
+        self.queue.put(("control", (request, box, done)))
+        if not done.wait(3.0):
+            return {"ok": False, "error": "tuner busy"}
+        return box[0]
+
+    def _control_exec(self, request):
+        cmd = request.get("cmd")
+        if cmd == "status":
+            label = self._reg_state[0] if self._reg_state else ""
+            return {"ok": True, "target": dict(cfg["target_power"]), "mode": self._reg_mode(),
+                    "reg": bool(self._reg_active), "state": label, "amp": bool(self._amp_connected),
+                    "tune": self._remote_tune.state()}
+        if cmd == "tune_stop":                      # always allowed, whatever the input or receiver
+            if self.running:
+                self._remote_tune.stop()
+                request_stop()
+            return {"ok": True}
+        if self._locked:
+            return {"ok": False, "error": "unknown source on the amplifier input"}
+        if cmd == "step":
+            mode, direction = request.get("mode"), request.get("dir")
+            if mode not in ("CW", "DIGU") or direction not in (-1, 1):
+                return {"ok": False, "error": "bad step"}
+            self._reg_step(mode, direction)
+            return {"ok": True}
+        if cmd == "reg":
+            if bool(request.get("on")) != self._reg_active:
+                self._reg_toggle()
+            return {"ok": True}
+        if cmd in ("tune", "sweep"):
+            return self._control_tune(request)
+        return {"ok": False, "error": "unknown command"}
+
+    def _control_tune(self, request):
+        """A tune or sweep on the receiver and radio named in the request (stationhub takes them from TCISync).
+        A sweep is the half band that VFO A on the receiver is in, as the sweep button here."""
+        port = int(_tci_url().rsplit(":", 1)[1])
+        reason = RemoteTune.refusal(request, latest, time.time(), self.running, port)
+        if reason:
+            return {"ok": False, "error": reason}
+        trx = request["trx"]
+        sweep = request.get("cmd") == "sweep"
+        band = RemoteTune.band_for(trx, latest) if sweep else None
+        number = self._remote_tune.start("sweep" if sweep else "tune", band)
+        self.running = True
+        stop_requested.clear()
+        _set_tx_trx(trx, "control")
+        self._log(f"Sweep (remote) RX{trx+1} {band.upper()}" if sweep else f"Manual Tune (remote) RX{trx+1}")
+        threading.Thread(target=self._run_remote, args=(trx, band), daemon=True).start()
+        return {"ok": True, "id": number}
+
+    def _run_remote(self, trx, band=None):
+        def callback(event, data):
+            if event == "error":
+                self._remote_tune.error(data)
+            if event == "progress":              # only the control interface follows a sweep step by step
+                self._remote_tune.note(*data)
+                return
+            self.callback(event, data)
+        try:
+            if band:
+                run_tune(band, callback, trx)
+            else:
+                manual_tune(callback, trx)
+        except Exception as e:
+            self._remote_tune.error(e)
+            self.queue.put(("error", str(e)))
+        finally:
+            self._remote_tune.finish()
+            self.queue.put(("done", None))
 
     def _reg_toggle(self):
         self._reg_active = not self._reg_active
@@ -1736,7 +1844,12 @@ class TunerGUI:
             while True:
                 event, data = self.queue.get_nowait()
 
-                if event == "status":
+                if event == "control":
+                    request, box, done = data
+                    box.append(self._control_exec(request))
+                    done.set()
+
+                elif event == "status":
                     self.radio_lbl.config(text=data, fg=TEXT)
                     self._log_add(f"{data}\n")
 
