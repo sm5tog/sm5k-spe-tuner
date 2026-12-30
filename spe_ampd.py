@@ -85,6 +85,21 @@ def get_reflected_power(pkt):
     val = (pkt[29] << 8) | pkt[28]
     return val / 10.0
 
+SWR_CALC_MIN_W = 20.0   # under den uteffekten är den reflekterade mätningen för grov för att ge ett SWR
+
+def swr_from_powers(power, reflected):
+    """SWR uträknat ur uteffekt och reflekterad effekt (båda i W), eller None.
+    Slutsteget ger ingen egen SWR-mätning i OPERATE (get_swr), därför räknas den här. Uteffekten antas vara den
+    framåtgående effekten: gamma = sqrt(refl / fram), SWR = (1 + gamma) / (1 - gamma). Är den i själva verket
+    framåt minus reflekterat blir SWR ungefär 0,03 enheter lägre vid SWR 1,7. Det är en uppskattning, inte
+    slutstegets mätning, och går därför ut i eget fält (swr_calc)."""
+    if not isinstance(power, (int, float)) or not isinstance(reflected, (int, float)):
+        return None
+    if power < SWR_CALC_MIN_W or reflected < 0 or reflected >= power:
+        return None
+    gamma = (reflected / power) ** 0.5
+    return round((1 + gamma) / (1 - gamma), 2)
+
 def get_temp_unit(pkt):
     return "°C" if (pkt[5] & 0b10000000) else "°F"
 
@@ -205,9 +220,11 @@ class AmpState:
                 self.broadcast({"type": "serial_status", "value": "connected"})
 
             flags = get_flags(pkt)
+            power = round(get_power(pkt), 1)
+            reflected = get_reflected_power(pkt)
             self.broadcast({
                 "type": "telemetry",
-                "power":      round(get_power(pkt), 1),
+                "power":      power,
                 "tx":         flags["tx"],
                 "op":         flags["op"],
                 "tune":       flags["tune"],
@@ -219,7 +236,8 @@ class AmpState:
                 "temp":       get_temp(pkt),
                 "temp_unit":  get_temp_unit(pkt),
                 "swr":        get_swr(pkt),
-                "reflected":  get_reflected_power(pkt),
+                "reflected":  reflected,
+                "swr_calc":   swr_from_powers(power, reflected),
                 "input":      get_input(pkt),
             })
 
